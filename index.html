@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TikTok-Raten</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--line:#ccc;--acc:#1a1a1a;--on:#fff;--ok:#1e8a5a;--no:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--line:#444;--acc:#eee;--on:#161616;--ok:#4cc38a;--no:#ff7b6b}}
+body{font:16px/1.5 system-ui,sans-serif;max-width:460px;margin:2rem auto;padding:0 1rem;color:var(--fg);background:var(--bg)}
+input,textarea,button{font:inherit;padding:.6rem .75rem;margin:.25rem 0;width:100%;box-sizing:border-box;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+button{background:var(--acc);color:var(--on);border:0;cursor:pointer}
+button.o{background:var(--bg);color:var(--fg);border:1px solid var(--acc)}
+button.sel{background:var(--ok);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+a{color:var(--fg);word-break:break-all}
+.ok{color:var(--ok)}.no{color:var(--no)}
+.big{font-size:1.1rem;padding:1rem;border:1px solid var(--line);border-radius:6px;display:block}
+li{margin:.2rem 0}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script>
+const SUPABASE_URL = 'DEINE_SUPABASE_URL';
+const SUPABASE_KEY = 'DEIN_ANON_KEY';
+const MIN = 4, MAX = 10, PER = 5;
+
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = s => document.querySelector(s), app = $('#app');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let code = localStorage.getItem('code'), me = null, name = localStorage.getItem('name') || '';
+let screen = '', timer, S = null, msg = '';
+
+function show(key, html){ if (screen === key) return false; screen = key; app.innerHTML = html; return true; }
+function err(m){ msg = m; const e = $('#m'); if (e) e.textContent = m; }
+
+/* ---------- Start ---------- */
+function home(){
+  show('home', `<h2>TikTok-Raten</h2>
+    <input id="n" placeholder="Dein Name" maxlength="20" value="${esc(name)}">
+    <button onclick="create()">Lobby erstellen</button>
+    <input id="c" placeholder="Lobby-Code" maxlength="4" style="text-transform:uppercase">
+    <button class="o" onclick="join()">Beitreten</button>
+    <p id="m" class="no"></p>`);
+  err(msg);
+}
+function newId(){ return crypto.randomUUID(); }
+
+async function create(){
+  name = $('#n').value.trim(); if (!name) return err('Bitte Namen eingeben');
+  const c = Math.random().toString(36).slice(2, 6).toUpperCase(), id = newId();
+  let r = await db.from('lobbies').insert({ code: c, host: id });
+  if (r.error) return err(r.error.message);
+  r = await db.from('players').insert({ id, code: c, name });
+  if (r.error) return err(r.error.message);
+  enter(c, id);
+}
+async function join(){
+  name = $('#n').value.trim(); if (!name) return err('Bitte Namen eingeben');
+  const c = $('#c').value.trim().toUpperCase();
+  const { data: l } = await db.from('lobbies').select().eq('code', c).maybeSingle();
+  if (!l) return err('Lobby nicht gefunden');
+  const { data: p } = await db.from('players').select().eq('code', c);
+  let id = localStorage.getItem('pid_' + c);
+  if (!p.some(x => x.id === id)){
+    if (l.phase !== 'lobby') return err('Das Spiel läuft schon');
+    if (p.length >= MAX) return err('Lobby ist voll');
+    id = newId();
+    const r = await db.from('players').insert({ id, code: c, name });
+    if (r.error) return err(r.error.message);
+  }
+  enter(c, id);
+}
+function enter(c, id){
+  code = c; msg = '';
+  localStorage.setItem('code', c); localStorage.setItem('name', name); localStorage.setItem('pid_' + c, id);
+  screen = ''; tick();
+}
+function leave(m){
+  localStorage.removeItem('code'); code = null; msg = m || ''; screen = ''; clearTimeout(timer); home();
+}
+
+/* ---------- Polling ---------- */
+async function tick(){
+  clearTimeout(timer);
+  if (!code) return home();
+  me = localStorage.getItem('pid_' + code);
+  try {
+    const [l, p, k, g] = await Promise.all([
+      db.from('lobbies').select().eq('code', code).maybeSingle(),
+      db.from('players').select().eq('code', code).order('name'),
+      db.from('links').select().eq('code', code),
+      db.from('guesses').select().eq('code', code)
+    ]);
+    if (!l.error && !p.error){
+      if (!l.data || !p.data.some(x => x.id === me)) return leave('Lobby wurde beendet');
+      S = { l: l.data, p: p.data, k: k.data || [], g: g.data || [] };
+      S.host = S.l.host === me;
+      if (S.l.phase === 'lobby') lobbyView();
+      else if (S.l.phase === 'play') playView();
+      else doneView();
+    }
+  } catch (e) { console.error(e); }
+  timer = setTimeout(tick, 1500);
+}
+
+/* ---------- Lobby ---------- */
+function lobbyView(){
+  const mine = S.k.filter(x => x.owner === me).map(x => x.url);
+  if (show('lobby', `<h2>Lobby <b>${code}</b></h2>
+    <p>Teile den Code. ${MIN}–${MAX} Spieler.</p>
+    <ul id="pl"></ul>
+    <p>Deine ${PER} TikTok-Links, einer pro Zeile:</p>
+    <textarea id="lk" rows="6" placeholder="https://www.tiktok.com/..."></textarea>
+    <button onclick="saveLinks()">Links speichern</button>
+    <p id="lm"></p>
+    <button id="st" onclick="start()" hidden>Spiel starten</button>`))
+    $('#lk').value = mine.join('\n');
+  const cnt = id => S.k.filter(x => x.owner === id).length;
+  $('#pl').innerHTML = S.p.map(p => `<li>${esc(p.name)} ${cnt(p.id) === PER ? '<span class="ok">✓</span>' : cnt(p.id) + '/' + PER}</li>`).join('');
+  const st = $('#st');
+  st.hidden = !S.host;
+  st.disabled = !(S.p.length >= MIN && S.p.every(p => cnt(p.id) === PER));
+}
+async function saveLinks(){
+  const u = $('#lk').value.split('\n').map(s => s.trim()).filter(Boolean);
+  if (u.length !== PER || u.some(x => !/^https?:\/\/([\w-]+\.)?tiktok\.com\//i.test(x)))
+    return $('#lm').textContent = `Genau ${PER} TikTok-Links nötig`;
+  await db.from('links').delete().eq('owner', me);
+  const r = await db.from('links').insert(u.map(url => ({ code, owner: me, url })));
+  $('#lm').textContent = r.error ? r.error.message : 'Gespeichert ✓';
+}
+async function start(){
+  const ids = S.k.map(x => [Math.random(), x.id]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+  await db.from('lobbies').update({ phase: 'play', round: 0, revealed: false, ord: ids }).eq('code', code);
+  tick();
+}
+
+/* ---------- Spiel ---------- */
+function scores(){
+  const o = {}; S.p.forEach(p => o[p.id] = 0);
+  S.g.forEach(g => { const k = S.k.find(x => x.id === g.link_id); if (k && k.owner === g.guess) o[g.player]++; });
+  return S.p.map(p => [p.name, o[p.id]]).sort((a, b) => b[1] - a[1]);
+}
+const board = () => '<ol>' + scores().map(s => `<li>${esc(s[0])}: ${s[1]}</li>`).join('') + '</ol>';
+
+function playView(){
+  const l = S.l, id = l.ord[l.round], k = S.k.find(x => x.id === id);
+  if (!k) return;
+  const owner = S.p.find(x => x.id === k.owner), mine = k.owner === me;
+  const gs = S.g.filter(x => x.link_id === id), my = gs.find(x => x.player === me);
+  const last = l.round + 1 >= l.ord.length;
+
+  show('play' + l.round, `<h2>Runde ${l.round + 1} / ${l.ord.length}</h2>
+    <a class="big" href="${esc(k.url)}" target="_blank" rel="noopener">${esc(k.url)}</a>
+    <p id="info"></p><div id="opts"></div><div id="res"></div>
+    <button id="rv" onclick="reveal()" hidden>Auflösen</button>
+    <button id="nx" onclick="next()" hidden>${last ? 'Ergebnis' : 'Nächste Runde'}</button>`);
+
+  $('#info').textContent = l.revealed ? '' :
+    (mine ? 'Das ist dein Link. Du rätst nicht mit.' : (my ? 'Gewählt. Du kannst noch ändern.' : 'Von wem ist das?')) +
+    ` (${gs.length}/${S.p.length - 1} haben geraten)`;
+
+  $('#opts').innerHTML = (l.revealed || mine) ? '' :
+    S.p.filter(p => p.id !== me).map(p =>
+      `<button class="${my && my.guess === p.id ? 'sel' : 'o'}" onclick="guess('${p.id}')">${esc(p.name)}</button>`).join('');
+
+  $('#res').innerHTML = !l.revealed ? '' :
+    `<p>Von: <b>${esc(owner.name)}</b></p><ul>` +
+    gs.map(g => { const a = S.p.find(x => x.id === g.player), b = S.p.find(x => x.id === g.guess);
+      return `<li>${esc(a ? a.name : '?')} → ${esc(b ? b.name : '?')} ${g.guess === k.owner ? '<span class="ok">✓</span>' : '<span class="no">✗</span>'}</li>`; }).join('') +
+    `</ul><h3>Punkte</h3>${board()}`;
+
+  $('#rv').hidden = !S.host || l.revealed;
+  $('#nx').hidden = !S.host || !l.revealed;
+  if (S.host && !l.revealed && gs.length >= S.p.length - 1) reveal();
+}
+async function guess(pid){
+  const l = S.l;
+  await db.from('guesses').upsert({ link_id: l.ord[l.round], player: me, code, guess: pid });
+  tick();
+}
+async function reveal(){ await db.from('lobbies').update({ revealed: true }).eq('code', code); tick(); }
+async function next(){
+  const l = S.l, last = l.round + 1 >= l.ord.length;
+  await db.from('lobbies').update(last ? { phase: 'done' } : { round: l.round + 1, revealed: false }).eq('code', code);
+  tick();
+}
+
+/* ---------- Ende ---------- */
+function doneView(){
+  show('done', `<h2>Bestenliste</h2><div id="bd"></div>
+    <button id="end" onclick="endGame()" hidden>Beenden und alle Daten löschen</button>
+    <button class="o" onclick="leave()">Verlassen</button>`);
+  $('#bd').innerHTML = board();
+  $('#end').hidden = !S.host;
+}
+async function endGame(){
+  await db.from('lobbies').delete().eq('code', code); // Cascade löscht alles
+  leave('Lobby beendet, Daten gelöscht');
+}
+
+tick();
+</script>
+</body>
+</html>
